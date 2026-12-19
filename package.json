@@ -1,0 +1,22 @@
+{
+  "name": "codehire-platform",
+  "version": "2.0.0",
+  "private": true,
+  "description": "CodeHire v2 — Enterprise AI-Powered 15-Department Hiring Intelligence Platform (MERN)",
+  "workspaces": [
+    "packages/*",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently -n SERVER,CLIENT -c indigo,cyan \"npm --workspace server run dev\" \"npm --workspace client run dev\"",
+    "dev:server": "npm --workspace server run dev",
+    "dev:client": "npm --workspace client run dev",
+    "build": "npm --workspace client run build",
+    "start": "npm --workspace server run start",
+    "test": "npm --workspace server run test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
