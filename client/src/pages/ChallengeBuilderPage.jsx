@@ -1,6 +1,6 @@
-import { useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { Plus, Trash2, ShieldAlert, CheckCircle2 } from "lucide-react";
+import { useState, useEffect } from "react";
+import { useNavigate, useParams, Link } from "react-router-dom";
+import { Plus, Trash2, ShieldAlert, CheckCircle2, ArrowLeft } from "lucide-react";
 import { DEPARTMENT_LIST, getDepartmentConfig } from "@codehire/shared";
 import api from "../api/client.js";
 import { useAppStore } from "../store/useAppStore.js";
@@ -16,11 +16,14 @@ const SECTION_RENDERERS = [
 ];
 
 export default function ChallengeBuilderPage() {
+  const { id: editChallengeId } = useParams();
+  const isEditing = Boolean(editChallengeId);
   const navigate = useNavigate();
   const { activeDepartment, pushToast } = useAppStore();
   const initialDept = activeDepartment === "all" ? "engineering" : activeDepartment;
   const initialCfg = getDepartmentConfig(initialDept);
 
+  const [loadingExisting, setLoadingExisting] = useState(isEditing);
   const [departmentType, setDepartmentType] = useState(initialDept);
   const [title, setTitle] = useState("");
   const [roleTitle, setRoleTitle] = useState("");
@@ -46,23 +49,50 @@ export default function ChallengeBuilderPage() {
   const [biasResult, setBiasResult] = useState(null);
   const [saving, setSaving] = useState(false);
 
+  // Hydrate existing challenge when editing (/challenges/:id/edit)
+  useEffect(() => {
+    if (!editChallengeId) return;
+    api
+      .get(`/challenges/${editChallengeId}`)
+      .then((res) => {
+        const ch = res.data.challenge;
+        setDepartmentType(ch.departmentType);
+        setTitle(ch.title);
+        setRoleTitle(ch.roleTitle || "");
+        setDescription(ch.description || "");
+        setChallengeType(ch.challengeType);
+        setDifficulty(ch.difficulty);
+        setTimeLimitMinutes(ch.timeLimitMinutes);
+        if (ch.rubric?.length) setRubric(ch.rubric);
+        if (ch.sections?.length) setSections(ch.sections);
+      })
+      .catch(() => {
+        pushToast({ type: "warning", title: "Challenge not found" });
+        navigate("/challenges");
+      })
+      .finally(() => setLoadingExisting(false));
+  }, [editChallengeId, navigate, pushToast]);
+
   const deptCfg = getDepartmentConfig(departmentType);
+  const totalRubricWeight = rubric.reduce((sum, r) => sum + Number(r.weight || 0), 0);
 
   const handleDeptChange = (nextDept) => {
     const cfg = getDepartmentConfig(nextDept);
     setDepartmentType(nextDept);
     setChallengeType(cfg.challengeTypes[0].id);
     setRubric(cfg.defaultRubric);
-    setSections([
-      {
-        order: 1,
-        type: cfg.challengeTypes[0].renderer,
-        title: `${cfg.challengeTypes[0].label} — Core Task`,
-        instructions: "",
-        config: {},
-        testCases: [],
-      },
-    ]);
+    if (!isEditing) {
+      setSections([
+        {
+          order: 1,
+          type: cfg.challengeTypes[0].renderer,
+          title: `${cfg.challengeTypes[0].label} — Core Task`,
+          instructions: "",
+          config: {},
+          testCases: [],
+        },
+      ]);
+    }
   };
 
   const addSection = () => {
@@ -83,6 +113,22 @@ export default function ChallengeBuilderPage() {
     setSections(sections.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
   };
 
+  const updateSectionConfig = (idx, cfgPatch) => {
+    const current = sections[idx]?.config || {};
+    updateSection(idx, { config: { ...current, ...cfgPatch } });
+  };
+
+  const updateRubricItem = (idx, patch) => {
+    setRubric(rubric.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+  };
+
+  const addRubricDimension = () => {
+    setRubric([
+      ...rubric,
+      { dimension: "New Evaluation Dimension", weight: 10, description: "Observable evidence criteria" },
+    ]);
+  };
+
   const runBiasScan = async () => {
     const text = [title, description, ...sections.map((s) => `${s.title} ${s.instructions}`)].join(" ");
     const res = await api.post("/challenges/scan-bias", { text });
@@ -91,9 +137,17 @@ export default function ChallengeBuilderPage() {
 
   const handlePublish = async (e) => {
     e.preventDefault();
+    if (totalRubricWeight !== 100) {
+      pushToast({
+        type: "warning",
+        title: `Rubric weights must sum to 100% (currently ${totalRubricWeight}%)`,
+      });
+      return;
+    }
+
     setSaving(true);
     try {
-      const res = await api.post("/challenges", {
+      const payload = {
         title,
         roleTitle,
         description,
@@ -104,27 +158,54 @@ export default function ChallengeBuilderPage() {
         rubric,
         sections,
         status: "active",
-      });
-      pushToast({
-        type: "success",
-        title: "Challenge Published!",
-        message: `Shareable zero-auth link /c/${res.data.link.shortCode} generated.`,
-      });
-      navigate(`/challenges/${res.data.challenge._id}`);
+      };
+
+      if (isEditing) {
+        await api.put(`/challenges/${editChallengeId}`, payload);
+        pushToast({
+          type: "success",
+          title: "Challenge Updated Live!",
+          message: "All connected candidate portals received the update.",
+        });
+        navigate(`/challenges/${editChallengeId}`);
+      } else {
+        const res = await api.post("/challenges", payload);
+        pushToast({
+          type: "success",
+          title: "Challenge Published!",
+          message: `Shareable zero-auth link /c/${res.data.link.shortCode} generated.`,
+        });
+        navigate(`/challenges/${res.data.challenge._id}`);
+      }
     } catch (err) {
-      pushToast({ type: "warning", title: err.response?.data?.message || "Failed to publish" });
+      pushToast({ type: "warning", title: err.response?.data?.message || "Failed to save challenge" });
     } finally {
       setSaving(false);
     }
   };
 
+  if (loadingExisting) {
+    return <div className="py-16 text-center text-sm text-slate-400">Loading challenge configuration...</div>;
+  }
+
   return (
     <form onSubmit={handlePublish} className="space-y-6 max-w-5xl">
+      {isEditing && (
+        <Link
+          to={`/challenges/${editChallengeId}`}
+          className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400 hover:text-white"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" /> Back to Challenge Detail
+        </Link>
+      )}
+
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-extrabold text-white">Multi-Section Challenge Builder</h1>
+          <h1 className="text-2xl font-extrabold text-white">
+            {isEditing ? "Edit Multi-Section Challenge" : "Multi-Section Challenge Builder"}
+          </h1>
           <p className="text-xs text-slate-400 mt-1">
-            Combine interactive department sandboxes, weighted Dual-AI rubrics, and Bias Shield verification.
+            Configure interactive department sandboxes, custom Dual-AI rubric weights, and Bias Shield checks.
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -142,7 +223,11 @@ export default function ChallengeBuilderPage() {
             className="px-5 py-2.5 rounded-xl text-xs font-bold text-white shadow-lg cursor-pointer"
             style={{ backgroundColor: deptCfg.color }}
           >
-            {saving ? "Publishing..." : "Publish & Generate /c/ Link →"}
+            {saving
+              ? "Saving..."
+              : isEditing
+                ? "Save Changes Live →"
+                : "Publish & Generate /c/ Link →"}
           </button>
         </div>
       </div>
@@ -195,7 +280,7 @@ export default function ChallengeBuilderPage() {
               onChange={(e) => {
                 const ct = deptCfg.challengeTypes.find((x) => x.id === e.target.value);
                 setChallengeType(e.target.value);
-                if (ct && sections.length === 1) {
+                if (ct && sections.length === 1 && !isEditing) {
                   updateSection(0, { type: ct.renderer });
                 }
               }}
@@ -271,7 +356,7 @@ export default function ChallengeBuilderPage() {
         </div>
       </div>
 
-      {/* Interactive Challenge Sections */}
+      {/* Interactive Challenge Sections + Per-Sandbox Configurators */}
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="text-base font-bold text-white">Challenge Sections ({sections.length})</h2>
@@ -331,16 +416,26 @@ export default function ChallengeBuilderPage() {
               className="w-full rounded-xl bg-white/5 border border-white/10 p-3 text-xs text-white"
             />
 
+            {/* 1. Code Sandbox Configurator */}
             {sec.type === "code" && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">Starter Code</label>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] text-slate-400">Starter Code & Language</label>
+                    <select
+                      value={sec.config?.language || "javascript"}
+                      onChange={(e) => updateSectionConfig(idx, { language: e.target.value })}
+                      className="rounded-lg bg-[#181C2A] border border-white/10 px-2 py-0.5 text-[11px] text-white"
+                    >
+                      <option value="javascript">JavaScript</option>
+                      <option value="typescript">TypeScript</option>
+                      <option value="python">Python 3</option>
+                    </select>
+                  </div>
                   <textarea
                     rows={4}
                     value={sec.config?.starterCode || ""}
-                    onChange={(e) =>
-                      updateSection(idx, { config: { ...sec.config, starterCode: e.target.value } })
-                    }
+                    onChange={(e) => updateSectionConfig(idx, { starterCode: e.target.value })}
                     className="w-full rounded-xl bg-black/35 border border-white/10 p-2.5 font-mono text-xs text-emerald-300"
                   />
                 </div>
@@ -386,6 +481,17 @@ export default function ChallengeBuilderPage() {
                           />
                           Hidden
                         </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSection(idx, {
+                              testCases: sec.testCases.filter((_, k) => k !== tIdx),
+                            })
+                          }
+                          className="text-slate-500 hover:text-rose-400 cursor-pointer"
+                        >
+                          ×
+                        </button>
                       </div>
                     ))}
                     <button
@@ -406,21 +512,219 @@ export default function ChallengeBuilderPage() {
                 </div>
               </div>
             )}
+
+            {/* 2. Whiteboard / Design Diff Benchmark Configurator */}
+            {sec.type === "whiteboard" && (
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Design Diff / Architecture Reference Elements (comma-separated, hidden benchmark)
+                </label>
+                <input
+                  value={(sec.config?.referenceNodes || []).join(", ")}
+                  onChange={(e) =>
+                    updateSectionConfig(idx, {
+                      referenceNodes: e.target.value
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                  placeholder="e.g. API Gateway, Local Cache, Primary DB, Circuit Breaker"
+                  className="w-full rounded-xl bg-black/30 border border-white/10 px-3 py-2 text-xs text-white"
+                />
+              </div>
+            )}
+
+            {/* 3. Financial / Prioritization Spreadsheet Configurator */}
+            {sec.type === "spreadsheet" && (
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Spreadsheet Column Headers (comma-separated)
+                </label>
+                <input
+                  value={(sec.config?.columns || ["Line Item", "Q1", "Q2", "Q3", "Q4", "Total"]).join(", ")}
+                  onChange={(e) =>
+                    updateSectionConfig(idx, {
+                      columns: e.target.value
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                  className="w-full rounded-xl bg-black/30 border border-white/10 px-3 py-2 text-xs text-white"
+                />
+              </div>
+            )}
+
+            {/* 4. Data Science SQL / Notebook Configurator */}
+            {sec.type === "data_sandbox" && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Dataset Table Name</label>
+                  <input
+                    value={sec.config?.datasetName || "customer_cohorts"}
+                    onChange={(e) => updateSectionConfig(idx, { datasetName: e.target.value })}
+                    className="w-full rounded-xl bg-black/30 border border-white/10 px-3 py-2 text-xs font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Starter SQL Query</label>
+                  <input
+                    value={sec.config?.starterQuery || "SELECT * FROM customer_cohorts;"}
+                    onChange={(e) => updateSectionConfig(idx, { starterQuery: e.target.value })}
+                    className="w-full rounded-xl bg-black/30 border border-white/10 px-3 py-2 text-xs font-mono text-emerald-300"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* 5. Shadow Assessment AI Simulation Configurator */}
+            {sec.type === "simulation" && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Simulation Scenario Title</label>
+                  <input
+                    value={sec.config?.scenarioTitle || sec.title}
+                    onChange={(e) => updateSectionConfig(idx, { scenarioTitle: e.target.value })}
+                    className="w-full rounded-xl bg-black/30 border border-white/10 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    AI Stakeholder Personas (`Name: Role`, comma-separated)
+                  </label>
+                  <input
+                    value={(
+                      sec.config?.personas ||
+                      deptCfg.simulationPersonas.map((p) => ({ name: p.name, role: p.role }))
+                    )
+                      .map((p) => `${p.name}: ${p.role}`)
+                      .join(", ")}
+                    onChange={(e) =>
+                      updateSectionConfig(idx, {
+                        personas: e.target.value
+                          .split(",")
+                          .map((pair) => {
+                            const [n, r] = pair.split(":");
+                            return n?.trim()
+                              ? {
+                                  name: n.trim(),
+                                  role: (r || "Stakeholder").trim(),
+                                  avatar: n
+                                    .trim()
+                                    .split(/\s+/)
+                                    .map((w) => w[0])
+                                    .join(""),
+                                }
+                              : null;
+                          })
+                          .filter(Boolean),
+                      })
+                    }
+                    className="w-full rounded-xl bg-black/30 border border-white/10 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* 6. Marketing Campaign Simulator Configurator */}
+            {sec.type === "campaign_simulator" && (
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Total Budget ($)</label>
+                  <input
+                    type="number"
+                    value={sec.config?.totalBudget || 50000}
+                    onChange={(e) => updateSectionConfig(idx, { totalBudget: Number(e.target.value) })}
+                    className="w-full rounded-xl bg-black/30 border border-white/10 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Target Blended CAC ($)</label>
+                  <input
+                    type="number"
+                    value={sec.config?.targetCac || 320}
+                    onChange={(e) => updateSectionConfig(idx, { targetCac: Number(e.target.value) })}
+                    className="w-full rounded-xl bg-black/30 border border-white/10 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Target Pipeline ROAS (x)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={sec.config?.targetRoas || 3.5}
+                    onChange={(e) => updateSectionConfig(idx, { targetRoas: Number(e.target.value) })}
+                    className="w-full rounded-xl bg-black/30 border border-white/10 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              </div>
+            )}
           </div>
         ))}
       </div>
 
-      {/* Dual-AI Evaluation Rubric */}
+      {/* Interactive Dual-AI Evaluation Rubric Editor */}
       <div className="glass-card rounded-3xl p-6 space-y-3">
-        <h2 className="text-base font-bold text-white">Dual-AI Consensus Evaluation Rubric</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-base font-bold text-white">Dual-AI Consensus Evaluation Rubric</h2>
+            <p className="text-[11px] text-slate-400">
+              Total Weight:{" "}
+              <strong className={totalRubricWeight === 100 ? "text-emerald-300" : "text-amber-300"}>
+                {totalRubricWeight}%
+              </strong>{" "}
+              (must equal 100%)
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={addRubricDimension}
+            className="px-3 py-1.5 rounded-xl bg-white/8 hover:bg-white/14 text-xs font-bold text-white cursor-pointer"
+          >
+            + Add Criterion
+          </button>
+        </div>
+
+        <div className="space-y-2.5">
           {rubric.map((r, i) => (
-            <div key={i} className="p-3 rounded-2xl bg-white/4 border border-white/8 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-white">{r.dimension}</div>
-                <div className="text-[11px] text-slate-400 truncate">{r.description}</div>
+            <div
+              key={i}
+              className="p-3 rounded-2xl bg-white/4 border border-white/8 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center"
+            >
+              <input
+                required
+                value={r.dimension}
+                onChange={(e) => updateRubricItem(i, { dimension: e.target.value })}
+                placeholder="Dimension name"
+                className="sm:col-span-4 rounded-lg bg-black/30 border border-white/10 px-2.5 py-1.5 text-xs font-bold text-white"
+              />
+              <input
+                value={r.description}
+                onChange={(e) => updateRubricItem(i, { description: e.target.value })}
+                placeholder="What high-bar evidence looks like..."
+                className="sm:col-span-6 rounded-lg bg-black/30 border border-white/10 px-2.5 py-1.5 text-xs text-slate-200"
+              />
+              <div className="sm:col-span-2 flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={r.weight}
+                  onChange={(e) => updateRubricItem(i, { weight: Number(e.target.value) })}
+                  className="w-16 rounded-lg bg-black/30 border border-white/10 px-2 py-1.5 text-xs font-mono font-bold text-indigo-300"
+                />
+                <span className="text-xs text-slate-400">%</span>
+                {rubric.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setRubric(rubric.filter((_, idx) => idx !== i))}
+                    className="p-1 text-slate-400 hover:text-rose-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
-              <span className="text-xs font-mono font-bold text-indigo-300 shrink-0">{r.weight}%</span>
             </div>
           ))}
         </div>

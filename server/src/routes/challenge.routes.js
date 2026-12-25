@@ -1,4 +1,5 @@
 import express from "express";
+import rateLimit from "express-rate-limit";
 import { customAlphabet } from "nanoid";
 import {
   PERMISSIONS,
@@ -23,6 +24,14 @@ router.use(requireAuth);
 
 const generateShortCode = customAlphabet("23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz", 8);
 
+const aiForgeLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: process.env.VITEST || process.env.NODE_ENV === "test" ? 500 : 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "AI Challenge Forge hourly limit reached (30/hr). Please try again shortly." },
+});
+
 // GET /api/challenges/templates — Built-in department blueprints
 router.get("/templates", async (req, res) => {
   const dept = req.query.department;
@@ -34,7 +43,7 @@ router.get("/templates", async (req, res) => {
 });
 
 // POST /api/challenges/forge — Challenge Forge AI Challenge Generator
-router.post("/forge", requirePermission(PERMISSIONS.USE_CHALLENGE_FORGE), async (req, res) => {
+router.post("/forge", aiForgeLimiter, requirePermission(PERMISSIONS.USE_CHALLENGE_FORGE), async (req, res) => {
   const {
     roleDescription,
     departmentType = req.activeDepartment !== "all" ? req.activeDepartment : "engineering",
@@ -95,15 +104,22 @@ router.post("/scan-bias", async (req, res) => {
   return res.json(result);
 });
 
-// GET /api/challenges
+// GET /api/challenges — Supports strict department scoping, search & pagination
 router.get("/", async (req, res) => {
   const filter = { orgId: req.orgId };
-  const dept = req.query.department || req.activeDepartment;
+  const dept = req.activeDepartment;
   if (dept && dept !== "all" && DEPARTMENT_IDS.includes(dept)) {
     filter.departmentType = dept;
   }
-  if (req.query.status) {
+  if (req.query.status && req.query.status !== "all") {
     filter.status = req.query.status;
+  }
+  if (req.query.search) {
+    const escaped = String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    filter.$or = [
+      { title: { $regex: escaped, $options: "i" } },
+      { roleTitle: { $regex: escaped, $options: "i" } },
+    ];
   }
 
   const challenges = await Challenge.find(filter).sort({ createdAt: -1 });

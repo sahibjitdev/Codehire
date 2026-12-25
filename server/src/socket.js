@@ -1,14 +1,28 @@
 import { Server } from "socket.io";
 import jwt from "jsonwebtoken";
+import { isOriginAllowed } from "./config/origins.js";
+import { CandidateSession } from "./models/index.js";
 
 let io = null;
 
 // Track live presence per org: orgId -> Map(socketId -> { userId, role, departmentType })
 const orgPresence = new Map();
-// Track live candidate sessions per org: orgId -> Map(socketId -> { sessionToken, candidateAlias, challengeId })
+// Track verified live candidate sessions per org: orgId -> Map(socketId -> { sessionToken, candidateAlias, challengeId })
 const candidatePresence = new Map();
 
+export function assertProductionJwtSecret() {
+  if (process.env.NODE_ENV === "production") {
+    const secret = process.env.JWT_SECRET || "";
+    if (secret.length < 32) {
+      throw new Error(
+        "FATAL: JWT_SECRET must be set to at least 32 characters in production."
+      );
+    }
+  }
+}
+
 export function getJwtSecret() {
+  assertProductionJwtSecret();
   return process.env.JWT_SECRET || "codehire_v2_dev_secret_change_in_prod_32b";
 }
 
@@ -28,9 +42,9 @@ export function initSocket(httpServer, allowedOrigins = []) {
   io = new Server(httpServer, {
     cors: {
       origin: (origin, callback) => {
-        if (!origin) return callback(null, true);
-        if (allowedOrigins.includes(origin)) return callback(null, true);
-        if (/^http:\/\/localhost:\d+$/.test(origin)) return callback(null, true);
+        if (isOriginAllowed(origin, allowedOrigins)) {
+          return callback(null, true);
+        }
         return callback(new Error(`Origin ${origin} not allowed by Socket.IO CORS`));
       },
       credentials: true,
@@ -53,6 +67,8 @@ export function initSocket(httpServer, allowedOrigins = []) {
   });
 
   io.on("connection", (socket) => {
+    let lastHeartbeatAt = 0;
+
     if (socket.user?.orgId) {
       const orgKey = socket.user.orgId.toString();
       socket.join(`org:${orgKey}`);
@@ -67,33 +83,56 @@ export function initSocket(httpServer, allowedOrigins = []) {
       broadcastPresence(orgKey);
     }
 
-    // Candidate subscribes to their portal link & active session for real-time status & evaluation streaming
-    socket.on("subscribe:portal", ({ shortCode, sessionToken, orgId, candidateAlias, challengeId } = {}) => {
-      if (typeof shortCode === "string" && shortCode.length >= 4) {
+    // Verify candidate sessionToken against MongoDB before joining session room or broadcasting org presence
+    socket.on("subscribe:portal", async ({ shortCode, sessionToken } = {}) => {
+      if (typeof shortCode === "string" && /^[a-zA-Z0-9_-]{4,24}$/.test(shortCode)) {
         socket.join(`portal:${shortCode}`);
       }
-      if (typeof sessionToken === "string" && sessionToken.length >= 12) {
-        socket.join(`session:${sessionToken}`);
-      }
-      if (orgId && sessionToken) {
-        const orgKey = orgId.toString();
-        socket.candidateOrgKey = orgKey;
-        if (!candidatePresence.has(orgKey)) candidatePresence.set(orgKey, new Map());
-        candidatePresence.get(orgKey).set(socket.id, {
-          sessionToken,
-          candidateAlias: candidateAlias || "Active Candidate",
-          challengeId: challengeId || "",
-          connectedAt: new Date().toISOString(),
-        });
-        broadcastPresence(orgKey);
+      if (typeof sessionToken === "string" && sessionToken.length >= 16) {
+        try {
+          const verified = await CandidateSession.findOne({ sessionToken }).select(
+            "orgId challengeId candidateAlias completedAt"
+          );
+          if (!verified) return;
+
+          socket.join(`session:${sessionToken}`);
+          socket.verifiedCandidate = {
+            orgKey: verified.orgId.toString(),
+            candidateAlias: verified.candidateAlias,
+            challengeId: verified.challengeId.toString(),
+            sessionToken,
+          };
+
+          if (!verified.completedAt) {
+            const orgKey = verified.orgId.toString();
+            if (!candidatePresence.has(orgKey)) candidatePresence.set(orgKey, new Map());
+            candidatePresence.get(orgKey).set(socket.id, {
+              sessionToken,
+              candidateAlias: verified.candidateAlias,
+              challengeId: verified.challengeId.toString(),
+              connectedAt: new Date().toISOString(),
+            });
+            broadcastPresence(orgKey);
+          }
+        } catch {
+          // ignore malformed lookup
+        }
       }
     });
 
-    // Live candidate heartbeat (current section & timer)
+    // Rate-limited (max 1 per 3s) & verified candidate heartbeat
     socket.on("candidate:heartbeat", (payload = {}) => {
-      if (socket.candidateOrgKey) {
-        io.to(`org:${socket.candidateOrgKey}`).emit("session:heartbeat", payload);
-      }
+      const now = Date.now();
+      if (!socket.verifiedCandidate || now - lastHeartbeatAt < 3000) return;
+      lastHeartbeatAt = now;
+
+      io.to(`org:${socket.verifiedCandidate.orgKey}`).emit("session:heartbeat", {
+        candidateAlias: socket.verifiedCandidate.candidateAlias,
+        challengeId: socket.verifiedCandidate.challengeId,
+        currentSection: Number(payload.currentSection) || 1,
+        timeRemainingSeconds: Math.max(0, Number(payload.timeRemainingSeconds) || 0),
+        isPaused: Boolean(payload.isPaused),
+      });
     });
 
     socket.on("disconnect", () => {
@@ -102,8 +141,8 @@ export function initSocket(httpServer, allowedOrigins = []) {
         orgPresence.get(orgKey)?.delete(socket.id);
         broadcastPresence(orgKey);
       }
-      if (socket.candidateOrgKey) {
-        const orgKey = socket.candidateOrgKey;
+      if (socket.verifiedCandidate?.orgKey) {
+        const orgKey = socket.verifiedCandidate.orgKey;
         candidatePresence.get(orgKey)?.delete(socket.id);
         broadcastPresence(orgKey);
       }

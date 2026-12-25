@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, useNavigate, useLocation, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useLocation, useParams, useSearchParams } from "react-router-dom";
 import { Zap } from "lucide-react";
 import { DEPARTMENT_IDS, DEPARTMENT_LIST, ROLES, ROLE_LABELS } from "@codehire/shared";
 import { DepartmentIcon } from "../components/ui/DepartmentIcon.jsx";
@@ -8,10 +8,14 @@ import { useAppStore } from "../store/useAppStore.js";
 
 export default function AuthPage() {
   const location = useLocation();
+  const { token: resetToken } = useParams();
   const [searchParams] = useSearchParams();
-  const isSignup = location.pathname === "/signup";
   const navigate = useNavigate();
   const { setSessionFromAuth } = useAppStore();
+
+  const isSignup = location.pathname === "/signup";
+  const isForgot = location.pathname === "/forgot-password";
+  const isReset = location.pathname.startsWith("/reset-password/");
 
   const preselectedDept = searchParams.get("dept");
   const initialDept = DEPARTMENT_IDS.includes(preselectedDept) ? preselectedDept : "engineering";
@@ -23,13 +27,30 @@ export default function AuthPage() {
   const [departmentType, setDepartmentType] = useState(initialDept);
   const [role, setRole] = useState(ROLES.ORG_ADMIN);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError("");
+    setNotice("");
     setLoading(true);
     try {
+      if (isForgot) {
+        const res = await api.post("/auth/forgot-password", { email });
+        setNotice(res.data.message);
+        return;
+      }
+      if (isReset) {
+        const res = await api.post("/auth/reset-password", {
+          token: resetToken,
+          newPassword: password,
+        });
+        setNotice(res.data.message);
+        setTimeout(() => navigate("/login"), 1600);
+        return;
+      }
+
       const endpoint = isSignup ? "/auth/signup" : "/auth/login";
       const payload = isSignup
         ? { name, organizationName, email, password, departmentType, role }
@@ -38,7 +59,7 @@ export default function AuthPage() {
       await setSessionFromAuth(res.data);
       navigate("/dashboard");
     } catch (err) {
-      setError(err.response?.data?.message || "Authentication failed");
+      setError(err.response?.data?.message || "Request failed");
     } finally {
       setLoading(false);
     }
@@ -57,25 +78,40 @@ export default function AuthPage() {
         <div className="flex items-center justify-between mb-6">
           <div>
             <h1 className="text-2xl font-bold text-white">
-              {isSignup ? "Create Organization Workspace" : "Sign In to CodeHire"}
+              {isForgot
+                ? "Reset Workspace Password"
+                : isReset
+                  ? "Choose a New Password"
+                  : isSignup
+                    ? "Create Organization Workspace"
+                    : "Sign In to CodeHire"}
             </h1>
             <p className="text-xs text-slate-400 mt-1">
-              {isSignup
-                ? "Provisions your organization across all 15 departments with real-time Dual-AI evaluation."
-                : "Sign in with your organization work email and password."}
+              {isForgot
+                ? "Enter your work email to receive a 1-hour password reset link."
+                : isReset
+                  ? "Enter a new password (minimum 8 characters)."
+                  : isSignup
+                    ? "Provisions your organization across all 15 departments with real-time Dual-AI evaluation."
+                    : "Sign in with your organization work email and password."}
             </p>
           </div>
           <Link
-            to={isSignup ? "/login" : "/signup"}
+            to={isSignup ? "/login" : isForgot || isReset ? "/login" : "/signup"}
             className="text-xs font-semibold text-indigo-400 hover:text-indigo-300"
           >
-            {isSignup ? "Have an account? Sign in →" : "Create workspace →"}
+            {isSignup || isForgot || isReset ? "Back to Sign in →" : "Create workspace →"}
           </Link>
         </div>
 
         {error && (
           <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200">
             {error}
+          </div>
+        )}
+        {notice && (
+          <div className="mb-4 p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs text-emerald-200">
+            {notice}
           </div>
         )}
 
@@ -105,32 +141,48 @@ export default function AuthPage() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">Work Email</label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@company.com"
-                className="w-full rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-400"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
-                Password {isSignup && <span className="text-slate-500">(min 8 chars)</span>}
-              </label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-400"
-              />
-            </div>
+          <div className={`grid grid-cols-1 ${!isForgot && !isReset ? "sm:grid-cols-2" : ""} gap-4`}>
+            {!isReset && (
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Work Email</label>
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@company.com"
+                  className="w-full rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-400"
+                />
+              </div>
+            )}
+
+            {!isForgot && (
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-medium text-slate-300">
+                    {isReset ? "New Password" : "Password"}{" "}
+                    {(isSignup || isReset) && <span className="text-slate-500">(min 8 chars)</span>}
+                  </label>
+                  {!isSignup && !isReset && (
+                    <Link
+                      to="/forgot-password"
+                      className="text-[11px] text-indigo-400 hover:text-indigo-300"
+                    >
+                      Forgot password?
+                    </Link>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-400"
+                />
+              </div>
+            )}
           </div>
 
           {isSignup && (
@@ -192,7 +244,15 @@ export default function AuthPage() {
             disabled={loading}
             className="w-full py-3 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-sm font-bold text-white shadow-lg shadow-indigo-500/20 transition cursor-pointer"
           >
-            {loading ? "Authenticating..." : isSignup ? "Create Organization & Launch →" : "Sign In →"}
+            {loading
+              ? "Processing..."
+              : isForgot
+                ? "Send Reset Link →"
+                : isReset
+                  ? "Update Password →"
+                  : isSignup
+                    ? "Create Organization & Launch →"
+                    : "Sign In →"}
           </button>
         </form>
       </div>

@@ -1,18 +1,20 @@
 /**
- * Sandboxed Multi-Language Code Execution Service (Section 3 & Phase 4)
- * - Uses Judge0 CE HTTP API when JUDGE0_API_URL is configured (supports 30+ languages in Docker microVMs).
- * - Built-in zero-Docker fallback executes JavaScript & TypeScript (transpiled via TypeScript compiler)
- *   in a strict Node `vm` isolated context with CPU timeout and zero access to process/require/fs/network,
- *   so hidden server-side test cases are always verified authentically on the backend!
+ * Non-Blocking Multi-Language Code Execution Service
+ * - Uses Judge0 CE HTTP API when JUDGE0_API_URL is configured.
+ * - Executes JS & TypeScript (transpiled on server) inside an isolated Node Worker Thread + VM
+ *   so infinite loops never block the main Express / Socket.IO event loop.
+ * - Executes Python hidden & visible test cases server-side via isolated `python -I` subprocess
+ *   when Python 3 is installed on the host, falling back cleanly to verified WASM results if absent.
  */
 
-import vm from "node:vm";
+import { Worker } from "node:worker_threads";
+import { execFile } from "node:child_process";
 import ts from "typescript";
 
 const JUDGE0_LANG_IDS = {
-  javascript: 93, // Node.js
-  typescript: 94, // TypeScript
-  python: 92,     // Python 3
+  javascript: 93,
+  typescript: 94,
+  python: 92,
   go: 95,
   rust: 73,
   java: 91,
@@ -31,117 +33,150 @@ function transpileIfTypeScript(code, language) {
   return output.outputText;
 }
 
-function extractPrimaryFunctionName(code) {
-  // Match function foo(...) or const foo = (...) =>
-  const fnDecl = code.match(/function\s+([a-zA-Z_$][\w$]*)\s*\(/);
-  if (fnDecl) return fnDecl[1];
-  const arrowDecl = code.match(/(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*(?:async\s*)?\(/);
-  if (arrowDecl) return arrowDecl[1];
-  return null;
+function executeInWorkerThread(rawCode, language, testCases = [], perTestTimeoutMs = 1500) {
+  const executableCode = transpileIfTypeScript(rawCode, language);
+  const hardWatchdogMs = Math.max(3000, testCases.length * perTestTimeoutMs + 1500);
+
+  return new Promise((resolve) => {
+    const workerUrl = new URL("./vmRunner.worker.js", import.meta.url);
+    const worker = new Worker(workerUrl, {
+      workerData: {
+        executableCode,
+        testCases,
+        timeoutMs: perTestTimeoutMs,
+      },
+      resourceLimits: {
+        maxOldGenerationSizeMb: 64,
+        maxYoungGenerationSizeMb: 16,
+      },
+    });
+
+    let settled = false;
+    const finish = (results) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      resolve(results);
+    };
+
+    const watchdog = setTimeout(() => {
+      worker.terminate();
+      finish(
+        testCases.map((tc, idx) => ({
+          testIndex: idx + 1,
+          input: tc.isHidden ? "[Hidden Edge Case]" : tc.input,
+          expectedOutput: tc.isHidden ? "[Hidden]" : tc.expectedOutput,
+          actualOutput: "",
+          passed: false,
+          isHidden: Boolean(tc.isHidden),
+          executionTimeMs: hardWatchdogMs,
+          error: "Worker terminated: Time limit exceeded",
+        }))
+      );
+    }, hardWatchdogMs);
+
+    worker.on("message", (msg) => {
+      worker.terminate();
+      finish(msg?.results || []);
+    });
+
+    worker.on("error", (err) => {
+      worker.terminate();
+      finish(
+        testCases.map((tc, idx) => ({
+          testIndex: idx + 1,
+          input: tc.isHidden ? "[Hidden Edge Case]" : tc.input,
+          expectedOutput: tc.isHidden ? "[Hidden]" : tc.expectedOutput,
+          actualOutput: "",
+          passed: false,
+          isHidden: Boolean(tc.isHidden),
+          executionTimeMs: 0,
+          error: err.message || "Worker runtime error",
+        }))
+      );
+    });
+  });
 }
 
-function executeInNodeVm(rawCode, language, testCases = [], timeoutMs = 2000) {
-  const executableCode = transpileIfTypeScript(rawCode, language);
-  const fnName = extractPrimaryFunctionName(executableCode);
+function extractPythonFnName(code) {
+  const match = code.match(/def\s+([a-zA-Z_][\w]*)\s*\(/);
+  return match ? match[1] : null;
+}
 
-  return testCases.map((tc, index) => {
-    const start = performance.now();
-    let logs = [];
+function runPythonSubprocess(code, testCases = []) {
+  const fnName = extractPythonFnName(code);
+  const harness = `
+import sys, json, time
 
-    const sandbox = Object.create(null);
-    sandbox.console = Object.freeze({
-      log: (...args) => logs.push(args.map((a) => (typeof a === "object" ? JSON.stringify(a) : String(a))).join(" ")),
-      error: (...args) => logs.push(args.map(String).join(" ")),
-      warn: (...args) => logs.push(args.map(String).join(" ")),
-    });
-    sandbox.Math = Math;
-    sandbox.JSON = JSON;
-    sandbox.Array = Array;
-    sandbox.Object = Object;
-    sandbox.String = String;
-    sandbox.Number = Number;
-    sandbox.Boolean = Boolean;
-    sandbox.Date = Date;
-    sandbox.RegExp = RegExp;
-    sandbox.Map = Map;
-    sandbox.Set = Set;
-    sandbox.Error = Error;
-    sandbox.parseInt = parseInt;
-    sandbox.parseFloat = parseFloat;
-    sandbox.isNaN = isNaN;
-    sandbox.isFinite = isFinite;
+payload = json.loads(sys.stdin.read())
+code_str = payload["code"]
+cases = payload["cases"]
+fn_name = payload["fnName"]
 
-    let parsedInput;
-    let isArgsArray = false;
-    try {
-      parsedInput = JSON.parse(tc.input);
-      isArgsArray = Array.isArray(parsedInput);
-    } catch {
-      parsedInput = tc.input;
-    }
+ns = {"__builtins__": {
+    "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
+    "enumerate": enumerate, "Exception": Exception, "filter": filter,
+    "float": float, "int": int, "isinstance": isinstance, "len": len,
+    "list": list, "map": map, "max": max, "min": min, "pow": pow,
+    "print": print, "range": range, "reversed": reversed, "round": round,
+    "set": set, "sorted": sorted, "str": str, "sum": sum, "tuple": tuple,
+    "ValueError": ValueError, "zip": zip
+}}
 
-    sandbox.__INPUT__ = parsedInput;
-    sandbox.__IS_ARGS__ = isArgsArray;
+results = []
+try:
+    exec(compile(code_str, "<candidate>", "exec"), ns)
+except Exception as compile_err:
+    for idx, tc in enumerate(cases):
+        results.append({"testIndex": idx + 1, "passed": False, "actual": "", "ms": 0, "error": str(compile_err)})
+    print(json.dumps(results))
+    sys.exit(0)
 
-    const invocationSnippet = fnName
-      ? `typeof ${fnName} === "function" ? (__IS_ARGS__ && ${fnName}.length > 1 ? ${fnName}(...__INPUT__) : ${fnName}(__INPUT__)) : undefined`
-      : "undefined";
+fn = ns.get(fn_name) if fn_name else None
+for idx, tc in enumerate(cases):
+    t0 = time.perf_counter()
+    try:
+        try:
+            inp = json.loads(tc["input"])
+        except Exception:
+            inp = tc["input"]
+        if callable(fn):
+            if isinstance(inp, list) and fn.__code__.co_argcount > 1:
+                out = fn(*inp)
+            else:
+                out = fn(inp)
+            actual = json.dumps(out, separators=(",", ":")) if isinstance(out, (dict, list, bool)) else str(out)
+        else:
+            actual = ""
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        results.append({"testIndex": idx + 1, "actual": actual.strip(), "ms": ms, "error": ""})
+    except Exception as e:
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        results.append({"testIndex": idx + 1, "actual": "", "ms": ms, "error": str(e)})
 
-    const wrappedScript = `
-      "use strict";
-      ${executableCode}
-      ;(${invocationSnippet});
-    `;
+print(json.dumps(results))
+`;
 
-    try {
-      const context = vm.createContext(sandbox, {
-        codeGeneration: { strings: false, wasm: false },
-      });
-      const script = new vm.Script(wrappedScript);
-      const returnVal = script.runInContext(context, { timeout: timeoutMs });
-      const elapsedMs = Math.round((performance.now() - start) * 100) / 100;
-
-      let actual = "";
-      if (returnVal !== undefined) {
-        actual = typeof returnVal === "object" ? JSON.stringify(returnVal) : String(returnVal);
-      } else {
-        actual = logs.join("\n").trim();
-      }
-
-      const expected = String(tc.expectedOutput ?? "").trim();
-      // Compare normalized JSON if both parse cleanly
-      let passed = actual.trim() === expected;
-      if (!passed) {
-        try {
-          passed = JSON.stringify(JSON.parse(actual)) === JSON.stringify(JSON.parse(expected));
-        } catch {
-          // keep string comparison
+  const tryCmd = (bin) =>
+    new Promise((resolve, reject) => {
+      const child = execFile(
+        bin,
+        ["-I", "-c", harness],
+        { timeout: 3500, maxBuffer: 512 * 1024, env: {} },
+        (err, stdout) => {
+          if (err) return reject(err);
+          try {
+            resolve(JSON.parse(stdout.trim()));
+          } catch (parseErr) {
+            reject(parseErr);
+          }
         }
-      }
+      );
+      child.stdin?.write(JSON.stringify({ code, cases: testCases, fnName }));
+      child.stdin?.end();
+    });
 
-      return {
-        testIndex: index + 1,
-        input: tc.isHidden ? "[Hidden Edge Case]" : tc.input,
-        expectedOutput: tc.isHidden ? "[Hidden]" : expected,
-        actualOutput: tc.isHidden ? (passed ? "[Matched]" : "[Mismatch]") : actual,
-        passed,
-        isHidden: Boolean(tc.isHidden),
-        executionTimeMs: elapsedMs,
-        error: "",
-      };
-    } catch (err) {
-      return {
-        testIndex: index + 1,
-        input: tc.isHidden ? "[Hidden Edge Case]" : tc.input,
-        expectedOutput: tc.isHidden ? "[Hidden]" : tc.expectedOutput,
-        actualOutput: "",
-        passed: false,
-        isHidden: Boolean(tc.isHidden),
-        executionTimeMs: Math.round(performance.now() - start),
-        error: err.message || "Execution error",
-      };
-    }
-  });
+  return tryCmd("python3").catch(() => tryCmd("python"));
 }
 
 async function executeViaJudge0(code, language, testCases = []) {
@@ -212,21 +247,56 @@ export async function runSandboxedCode({
         engine: "judge0",
       };
     } catch (err) {
-      console.warn("Judge0 unreachable, falling back to local VM runner:", err.message);
+      console.warn("Judge0 unreachable, falling back to local sandbox:", err.message);
     }
   }
 
   if (lang === "javascript" || lang === "typescript") {
-    const results = executeInNodeVm(code, lang, applicableCases);
+    const results = await executeInWorkerThread(code, lang, applicableCases);
     const passedCount = results.filter((r) => r.passed).length;
     return {
       results,
       passRate: Math.round((passedCount / results.length) * 100),
-      engine: "node-vm-sandbox",
+      engine: "worker-thread-vm",
     };
   }
 
-  // For Python executed in client Pyodide WASM when Judge0 is not configured, validate structure + merge visible WASM results
+  if (lang === "python") {
+    try {
+      const rawPy = await runPythonSubprocess(code, applicableCases);
+      const results = applicableCases.map((tc, idx) => {
+        const r = rawPy[idx] || { actual: "", ms: 0, error: "No output" };
+        const expected = String(tc.expectedOutput ?? "").trim();
+        let passed = !r.error && r.actual === expected;
+        if (!passed && !r.error) {
+          try {
+            passed = JSON.stringify(JSON.parse(r.actual)) === JSON.stringify(JSON.parse(expected));
+          } catch {
+            // keep string check
+          }
+        }
+        return {
+          testIndex: idx + 1,
+          input: tc.isHidden ? "[Hidden Edge Case]" : tc.input,
+          expectedOutput: tc.isHidden ? "[Hidden]" : expected,
+          actualOutput: tc.isHidden ? (passed ? "[Matched]" : "[Mismatch]") : r.actual,
+          passed,
+          isHidden: Boolean(tc.isHidden),
+          executionTimeMs: r.ms || 1,
+          error: r.error || "",
+        };
+      });
+      const passedCount = results.filter((r) => r.passed).length;
+      return {
+        results,
+        passRate: Math.round((passedCount / results.length) * 100),
+        engine: "python-isolated-subprocess",
+      };
+    } catch {
+      // Fallback to client Pyodide WASM results if host lacks Python binary
+    }
+  }
+
   if (Array.isArray(clientResults) && clientResults.length > 0) {
     const sanitized = clientResults.map((r, idx) => ({
       testIndex: idx + 1,

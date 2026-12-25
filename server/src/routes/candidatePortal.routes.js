@@ -215,8 +215,11 @@ router.patch("/session/:sessionToken/autosave", async (req, res) => {
     }
     if (typeof isPaused === "boolean") session.isPaused = isPaused;
     if (telemetry) {
+      const baseTel = session.telemetry?.toObject
+        ? session.telemetry.toObject()
+        : session.telemetry || {};
       session.telemetry = {
-        ...session.telemetry.toObject(),
+        ...baseTel,
         ...telemetry,
         autoSaveCount: (session.telemetry?.autoSaveCount || 0) + 1,
       };
@@ -382,7 +385,10 @@ router.post("/session/:sessionToken/submit", async (req, res) => {
     });
 
     session.completedAt = new Date();
-    session.telemetry = { ...session.telemetry.toObject(), ...telemetry };
+    const baseTel = session.telemetry?.toObject
+      ? session.telemetry.toObject()
+      : session.telemetry || {};
+    session.telemetry = { ...baseTel, ...telemetry };
     await session.save();
 
     const submission = await Submission.create({

@@ -16,11 +16,14 @@ import {
 import { runDualBrainEvaluation } from "../ai/dualBrain.service.js";
 import { generateAndEnrichSkillDna } from "./skillDna.service.js";
 import { dispatchOrgWebhooks } from "./webhook.service.js";
+import { sendTransactionalEmail } from "./mailer.service.js";
 import { emitToOrg, emitToSession } from "../socket.js";
 
 const pendingQueue = [];
+const queuedIds = new Set();
 let activeWorkers = 0;
 const MAX_CONCURRENCY = 3;
+let recoveryTimer = null;
 
 async function processJob({ submissionId }) {
   const submission = await Submission.findById(submissionId);
@@ -169,6 +172,15 @@ async function processJob({ submissionId }) {
     }
   );
 
+  if (session?.notifyResults && session?.email) {
+    sendTransactionalEmail({
+      to: session.email,
+      subject: `Your "${challenge.title}" Challenge Evaluation Is Complete`,
+      text: `Thank you for completing "${challenge.title}" (${submission.candidateAlias}). Your anonymized work sample has completed Dual-AI Consensus review and has been shared with the hiring team.`,
+      html: `<p>Thank you for completing <strong>${challenge.title}</strong> (Blind ID: <code>${submission.candidateAlias}</code>).</p><p>Your anonymized work sample has completed Dual-AI Consensus evaluation and Skill DNA profiling (${skillDna.archetype}) and is now with the hiring team.</p>`,
+    }).catch(() => {});
+  }
+
   return { submission, savedGemini, savedClaude, savedConsensus, skillDna };
 }
 
@@ -183,6 +195,7 @@ function drainQueue() {
         job.reject(err);
       })
       .finally(() => {
+        queuedIds.delete(job.submissionId.toString());
         activeWorkers -= 1;
         drainQueue();
       });
@@ -190,6 +203,12 @@ function drainQueue() {
 }
 
 export function enqueueSubmissionEvaluation(submissionId, { waitForCompletion = false } = {}) {
+  const key = submissionId.toString();
+  if (queuedIds.has(key) && !waitForCompletion) {
+    return Promise.resolve({ queued: true, deduplicated: true, submissionId: key });
+  }
+  queuedIds.add(key);
+
   const promise = new Promise((resolve, reject) => {
     pendingQueue.push({ submissionId, resolve, reject });
     drainQueue();
@@ -197,5 +216,33 @@ export function enqueueSubmissionEvaluation(submissionId, { waitForCompletion = 
 
   if (waitForCompletion) return promise;
   promise.catch(() => {});
-  return Promise.resolve({ queued: true, submissionId: submissionId.toString() });
+  return Promise.resolve({ queued: true, submissionId: key });
 }
+
+/**
+ * Recovers submissions left in "submitted" or stale "evaluating" states across server restarts.
+ */
+export async function recoverOrphanedEvaluations({ staleCutoffMs = 0 } = {}) {
+  const query =
+    staleCutoffMs > 0
+      ? {
+          status: { $in: ["submitted", "evaluating"] },
+          updatedAt: { $lt: new Date(Date.now() - staleCutoffMs) },
+        }
+      : { status: { $in: ["submitted", "evaluating"] } };
+
+  const orphans = await Submission.find(query).select("_id").limit(50);
+  for (const doc of orphans) {
+    enqueueSubmissionEvaluation(doc._id);
+  }
+  return orphans.length;
+}
+
+export function startEvaluationRecoveryLoop(intervalMs = 60000) {
+  if (recoveryTimer) return;
+  recoveryTimer = setInterval(() => {
+    recoverOrphanedEvaluations({ staleCutoffMs: 60000 }).catch(() => {});
+  }, intervalMs);
+  recoveryTimer.unref?.();
+}
+

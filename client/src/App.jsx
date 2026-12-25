@@ -11,6 +11,7 @@ const ChallengeBuilderPage = lazy(() => import("./pages/ChallengeBuilderPage.jsx
 const ChallengeForgePage = lazy(() => import("./pages/ChallengeForgePage.jsx"));
 const ChallengeDetailPage = lazy(() => import("./pages/ChallengeDetailPage.jsx"));
 const SubmissionsPage = lazy(() => import("./pages/SubmissionsPage.jsx"));
+const CompareSubmissionsPage = lazy(() => import("./pages/CompareSubmissionsPage.jsx"));
 const SubmissionReviewPage = lazy(() => import("./pages/SubmissionReviewPage.jsx"));
 const AnalyticsPage = lazy(() => import("./pages/AnalyticsPage.jsx"));
 const BiasShieldPage = lazy(() => import("./pages/BiasShieldPage.jsx"));
@@ -52,6 +53,8 @@ export default function App() {
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<AuthPage />} />
         <Route path="/signup" element={<AuthPage />} />
+        <Route path="/forgot-password" element={<AuthPage />} />
+        <Route path="/reset-password/:token" element={<AuthPage />} />
 
         {/* Zero-Registration Candidate Challenge Portal */}
         <Route path="/c/:code" element={<CandidatePortalPage />} />
@@ -61,8 +64,10 @@ export default function App() {
         <Route path="/challenges" element={<Protected><ChallengesPage /></Protected>} />
         <Route path="/challenges/new" element={<Protected><ChallengeBuilderPage /></Protected>} />
         <Route path="/challenges/forge" element={<Protected><ChallengeForgePage /></Protected>} />
+        <Route path="/challenges/:id/edit" element={<Protected><ChallengeBuilderPage /></Protected>} />
         <Route path="/challenges/:id" element={<Protected><ChallengeDetailPage /></Protected>} />
         <Route path="/submissions" element={<Protected><SubmissionsPage /></Protected>} />
+        <Route path="/submissions/compare" element={<Protected><CompareSubmissionsPage /></Protected>} />
         <Route path="/submissions/:id" element={<Protected><SubmissionReviewPage /></Protected>} />
         <Route path="/submissions/:id/ai" element={<Protected><SubmissionReviewPage /></Protected>} />
         <Route path="/submissions/:id/dna" element={<Protected><SubmissionReviewPage /></Protected>} />

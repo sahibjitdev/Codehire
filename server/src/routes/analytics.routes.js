@@ -1,5 +1,5 @@
 import express from "express";
-import { DEPARTMENT_IDS, getDepartmentConfig } from "@codehire/shared";
+import { PERMISSIONS, DEPARTMENT_IDS, getDepartmentConfig } from "@codehire/shared";
 import {
   Challenge,
   CandidateSession,
@@ -10,9 +10,9 @@ import {
   Notification,
   Integration,
 } from "../models/index.js";
-import { requireAuth, recordAudit } from "../middleware/auth.middleware.js";
+import { requireAuth, requirePermission, recordAudit } from "../middleware/auth.middleware.js";
 import { computePipelineFairnessAudit } from "../services/biasShield.service.js";
-import { dispatchWebhookUrl } from "../services/webhook.service.js";
+import { dispatchWebhookUrl, validateSafeWebhookTarget } from "../services/webhook.service.js";
 import { emitToOrg } from "../socket.js";
 
 const router = express.Router();
@@ -20,7 +20,7 @@ router.use(requireAuth);
 
 // GET /api/analytics/overview
 router.get("/overview", async (req, res) => {
-  const dept = req.query.department || req.activeDepartment;
+  const dept = req.activeDepartment;
   const deptFilter =
     dept && dept !== "all" && DEPARTMENT_IDS.includes(dept)
       ? { orgId: req.orgId, departmentType: dept }
@@ -150,7 +150,7 @@ router.get("/overview", async (req, res) => {
 
 // GET /api/analytics/bias-shield
 router.get("/bias-shield", async (req, res) => {
-  const dept = req.query.department || req.activeDepartment;
+  const dept = req.activeDepartment;
   const filter =
     dept && dept !== "all" && DEPARTMENT_IDS.includes(dept)
       ? { orgId: req.orgId, departmentType: dept }
@@ -208,12 +208,17 @@ router.get("/integrations", async (req, res) => {
   return res.json({ integrations });
 });
 
-router.put("/integrations/:provider", async (req, res) => {
+router.put("/integrations/:provider", requirePermission(PERMISSIONS.MANAGE_INTEGRATIONS), async (req, res) => {
   const { provider } = req.params;
   const { isConnected, webhookUrl = "", config = {} } = req.body || {};
 
-  if (isConnected && webhookUrl && !/^https?:\/\/.+/i.test(webhookUrl)) {
-    return res.status(400).json({ message: "Provide a valid http:// or https:// webhook URL" });
+  let safeUrl = "";
+  if (webhookUrl && String(webhookUrl).trim()) {
+    try {
+      safeUrl = await validateSafeWebhookTarget(String(webhookUrl).trim());
+    } catch (err) {
+      return res.status(400).json({ message: err.message });
+    }
   }
 
   const doc = await Integration.findOneAndUpdate(
@@ -222,7 +227,7 @@ router.put("/integrations/:provider", async (req, res) => {
       orgId: req.orgId,
       provider,
       isConnected: Boolean(isConnected),
-      webhookUrl: String(webhookUrl || "").trim(),
+      webhookUrl: safeUrl,
       config,
       lastSyncedAt: isConnected ? new Date() : null,
     },
@@ -242,13 +247,19 @@ router.put("/integrations/:provider", async (req, res) => {
 });
 
 // POST /api/analytics/integrations/:provider/test — Fires a real HTTP webhook request
-router.post("/integrations/:provider/test", async (req, res) => {
+router.post("/integrations/:provider/test", requirePermission(PERMISSIONS.MANAGE_INTEGRATIONS), async (req, res) => {
   const { provider } = req.params;
   const doc = await Integration.findOne({ orgId: req.orgId, provider });
   const targetUrl = req.body?.webhookUrl || doc?.webhookUrl;
 
   if (!targetUrl) {
     return res.status(400).json({ message: "Configure a valid Webhook URL first to send a live test payload." });
+  }
+
+  try {
+    await validateSafeWebhookTarget(targetUrl);
+  } catch (err) {
+    return res.status(400).json({ message: err.message });
   }
 
   const delivery = await dispatchWebhookUrl(targetUrl, "integration.ping", {

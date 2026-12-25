@@ -1,9 +1,11 @@
 import express from "express";
+import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { DEPARTMENT_IDS, DEPARTMENT_LIST, ROLES } from "@codehire/shared";
 import { Organization, Department, Branding, User } from "../models/index.js";
 import { requireAuth, signAuthToken, recordAudit } from "../middleware/auth.middleware.js";
+import { sendTransactionalEmail } from "../services/mailer.service.js";
 import { emitToOrg } from "../socket.js";
 
 const router = express.Router();
@@ -166,7 +168,10 @@ router.put("/profile", requireAuth, async (req, res) => {
     req.user.name = String(name).trim();
   }
   if (preferences && typeof preferences === "object") {
-    req.user.preferences = { ...req.user.preferences.toObject(), ...preferences };
+    const basePrefs = req.user.preferences?.toObject
+      ? req.user.preferences.toObject()
+      : req.user.preferences || {};
+    req.user.preferences = { ...basePrefs, ...preferences };
   }
   await req.user.save();
   emitToOrg(req.orgId, "team:changed", { userId: req.user._id.toString() });
@@ -193,6 +198,65 @@ router.put("/password", requireAuth, async (req, res) => {
     entityId: req.user._id,
   });
   return res.json({ updated: true });
+});
+
+// POST /api/auth/forgot-password — Generates single-use SHA-256 hashed reset token
+router.post("/forgot-password", async (req, res) => {
+  const email = String(req.body?.email || "").toLowerCase().trim();
+  if (!email) {
+    return res.status(400).json({ message: "Work email is required" });
+  }
+
+  const user = await User.findOne({ email });
+  if (user) {
+    const rawToken = crypto.randomBytes(32).toString("hex");
+    const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
+    user.resetPasswordTokenHash = tokenHash;
+    user.resetPasswordExpiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+    await user.save();
+
+    const baseUrl = (process.env.CLIENT_URL || "http://localhost:5173").replace(/\/+$/, "");
+    const resetLink = `${baseUrl}/reset-password/${rawToken}`;
+
+    await sendTransactionalEmail({
+      to: user.email,
+      subject: "Reset your CodeHire workspace password",
+      text: `Reset your CodeHire password using this 1-hour link: ${resetLink}`,
+      html: `<p>Click below to reset your CodeHire password (valid for 1 hour):</p><p><a href="${resetLink}">${resetLink}</a></p>`,
+    });
+  }
+
+  // Always return generic message to prevent account enumeration
+  return res.json({
+    message: "If an account exists for that email, a password reset link has been sent.",
+  });
+});
+
+// POST /api/auth/reset-password — Verify token hash & set new password
+router.post("/reset-password", async (req, res) => {
+  const { token, newPassword } = req.body || {};
+  if (!token || !newPassword || String(newPassword).length < 8) {
+    return res.status(400).json({
+      message: "Valid reset token and new password (min 8 characters) are required",
+    });
+  }
+
+  const tokenHash = crypto.createHash("sha256").update(String(token)).digest("hex");
+  const user = await User.findOne({
+    resetPasswordTokenHash: tokenHash,
+    resetPasswordExpiresAt: { $gt: new Date() },
+  });
+
+  if (!user) {
+    return res.status(400).json({ message: "Reset link is invalid or has expired" });
+  }
+
+  user.passwordHash = await bcrypt.hash(String(newPassword), 10);
+  user.resetPasswordTokenHash = null;
+  user.resetPasswordExpiresAt = null;
+  await user.save();
+
+  return res.json({ reset: true, message: "Password updated. You can now sign in." });
 });
 
 export default router;

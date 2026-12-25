@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   Clock,
   Trash2,
+  Search,
 } from "lucide-react";
 import { getDepartmentConfig } from "@codehire/shared";
 import api from "../api/client.js";
@@ -21,6 +22,8 @@ export default function ChallengesPage() {
   const { activeDepartment, challengesVersion, pushToast } = useAppStore();
   const [challenges, setChallenges] = useState([]);
   const [templates, setTemplates] = useState([]);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
   const [copiedCode, setCopiedCode] = useState("");
   const [loading, setLoading] = useState(true);
 
@@ -31,8 +34,13 @@ export default function ChallengesPage() {
 
   useEffect(() => {
     let cancelled = false;
+    const params = new URLSearchParams();
+    params.set("department", activeDepartment);
+    if (statusFilter !== "all") params.set("status", statusFilter);
+    if (searchQuery.trim()) params.set("search", searchQuery.trim());
+
     Promise.all([
-      api.get(`/challenges?department=${activeDepartment}`),
+      api.get(`/challenges?${params.toString()}`),
       api.get(`/challenges/templates?department=${activeDepartment}`),
     ])
       .then(([chRes, tplRes]) => {
@@ -46,7 +54,7 @@ export default function ChallengesPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeDepartment, challengesVersion]);
+  }, [activeDepartment, statusFilter, searchQuery, challengesVersion]);
 
   const copyLink = (code) => {
     const url = `${window.location.origin}/c/${code}`;
@@ -126,6 +134,30 @@ export default function ChallengesPage() {
             New Challenge
           </Link>
         </div>
+      </div>
+
+      {/* Search & Status Filter */}
+      <div className="glass-card rounded-2xl p-3 flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-2 flex-1 min-w-[200px] bg-white/5 border border-white/10 rounded-xl px-3 py-1.5">
+          <Search className="w-3.5 h-3.5 text-slate-400" />
+          <input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search challenges by title or role..."
+            className="bg-transparent text-xs text-white focus:outline-none w-full"
+          />
+        </div>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="rounded-xl bg-[#181C2A] border border-white/10 px-3 py-1.5 text-xs font-semibold text-white"
+        >
+          <option value="all">All Statuses</option>
+          <option value="active">Active</option>
+          <option value="paused">Paused</option>
+          <option value="draft">Draft</option>
+          <option value="archived">Archived</option>
+        </select>
       </div>
 
       {loading ? (

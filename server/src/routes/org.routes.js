@@ -12,7 +12,13 @@ import {
   CandidateSession,
   SkillDna,
 } from "../models/index.js";
-import { requireAuth, requirePermission, recordAudit } from "../middleware/auth.middleware.js";
+import {
+  requireAuth,
+  requirePermission,
+  recordAudit,
+  canManageRole,
+  isOrgWideAdmin,
+} from "../middleware/auth.middleware.js";
 import { emitToOrg } from "../socket.js";
 
 const router = express.Router();
@@ -62,7 +68,12 @@ router.put("/settings", requirePermission(PERMISSIONS.MANAGE_ORG), async (req, r
 
   if (name) org.name = name;
   if (domain !== undefined) org.domain = domain;
-  if (settings) org.settings = { ...org.settings.toObject(), ...settings };
+  if (settings) {
+    const baseSettings = org.settings?.toObject
+      ? org.settings.toObject()
+      : org.settings || {};
+    org.settings = { ...baseSettings, ...settings };
+  }
   await org.save();
 
   emitToOrg(req.orgId, "org:changed", { organization: org });
@@ -138,6 +149,16 @@ router.post("/team/invite", requirePermission(PERMISSIONS.INVITE_USERS), async (
   if (!DEPARTMENT_IDS.includes(departmentType)) {
     return res.status(400).json({ message: "Invalid department" });
   }
+  if (!canManageRole(req.user.role, role)) {
+    return res.status(403).json({
+      message: `Your role (${req.user.role}) cannot assign the "${role}" role`,
+    });
+  }
+  if (!isOrgWideAdmin(req.user.role) && departmentType !== req.user.departmentType) {
+    return res.status(403).json({
+      message: "Department Heads can only invite members into their own department",
+    });
+  }
   const exists = await User.findOne({ email: email.toLowerCase() });
   if (exists) {
     return res.status(409).json({ message: "User with this email already exists" });
@@ -173,6 +194,18 @@ router.patch("/team/:userId", requirePermission(PERMISSIONS.INVITE_USERS), async
   const member = await User.findOne({ _id: req.params.userId, orgId: req.orgId });
   if (!member) return res.status(404).json({ message: "Team member not found" });
 
+  if (!canManageRole(req.user.role, member.role)) {
+    return res.status(403).json({ message: "Cannot modify a user with equal or higher role rank" });
+  }
+  if (role && !canManageRole(req.user.role, role)) {
+    return res.status(403).json({
+      message: `Your role (${req.user.role}) cannot promote users to "${role}"`,
+    });
+  }
+  if (!isOrgWideAdmin(req.user.role) && departmentType && departmentType !== req.user.departmentType) {
+    return res.status(403).json({ message: "Cannot reassign members outside your department" });
+  }
+
   if (role) member.role = role;
   if (departmentType && DEPARTMENT_IDS.includes(departmentType)) {
     member.departmentType = departmentType;
@@ -196,8 +229,12 @@ router.delete("/team/:userId", requirePermission(PERMISSIONS.INVITE_USERS), asyn
   if (String(req.params.userId) === String(req.user._id)) {
     return res.status(400).json({ message: "You cannot remove your own active account" });
   }
+  const target = await User.findOne({ _id: req.params.userId, orgId: req.orgId });
+  if (!target) return res.status(404).json({ message: "Team member not found" });
+  if (!canManageRole(req.user.role, target.role)) {
+    return res.status(403).json({ message: "Cannot remove a user with equal or higher role rank" });
+  }
   const deleted = await User.findOneAndDelete({ _id: req.params.userId, orgId: req.orgId });
-  if (!deleted) return res.status(404).json({ message: "Team member not found" });
 
   emitToOrg(req.orgId, "team:changed", { action: "removed", userId: req.params.userId });
 

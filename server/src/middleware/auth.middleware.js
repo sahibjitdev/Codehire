@@ -3,6 +3,29 @@ import { hasPermission, ROLES, DEPARTMENT_IDS } from "@codehire/shared";
 import { User, AuditLog } from "../models/index.js";
 import { getJwtSecret, emitToOrg } from "../socket.js";
 
+const ROLE_RANK = {
+  [ROLES.SUPER_ADMIN]: 5,
+  [ROLES.ORG_ADMIN]: 4,
+  [ROLES.DEPT_HEAD]: 3,
+  [ROLES.HIRING_MGR]: 2,
+  [ROLES.EVALUATOR]: 1,
+  [ROLES.CANDIDATE]: 0,
+};
+
+export function isOrgWideAdmin(role) {
+  return role === ROLES.SUPER_ADMIN || role === ROLES.ORG_ADMIN;
+}
+
+export function canManageRole(actorRole, targetRole) {
+  const actorRank = ROLE_RANK[actorRole] ?? 0;
+  const targetRank = ROLE_RANK[targetRole] ?? 99;
+  if (actorRole === ROLES.SUPER_ADMIN || actorRole === ROLES.ORG_ADMIN) {
+    return targetRole !== ROLES.SUPER_ADMIN || actorRole === ROLES.SUPER_ADMIN;
+  }
+  // Dept heads can only manage roles strictly below dept_head (hiring_mgr, evaluator)
+  return actorRank > targetRank;
+}
+
 export function signAuthToken(user) {
   return jwt.sign(
     {
@@ -33,11 +56,15 @@ export async function requireAuth(req, res, next) {
     req.user = user;
     req.orgId = user.orgId;
 
-    const requestedDept = req.headers["x-department"] || req.query.department;
-    const canSwitchAnyDept =
-      user.role === ROLES.SUPER_ADMIN || user.role === ROLES.ORG_ADMIN;
+    // Query param takes precedence over header ONLY for org-wide admins;
+    // department-scoped roles are strictly locked to their assigned departmentType.
+    const requestedDept = req.query.department || req.headers["x-department"];
 
-    if (canSwitchAnyDept && requestedDept && (DEPARTMENT_IDS.includes(requestedDept) || requestedDept === "all")) {
+    if (
+      isOrgWideAdmin(user.role) &&
+      requestedDept &&
+      (DEPARTMENT_IDS.includes(requestedDept) || requestedDept === "all")
+    ) {
       req.activeDepartment = requestedDept;
     } else {
       req.activeDepartment = user.departmentType;

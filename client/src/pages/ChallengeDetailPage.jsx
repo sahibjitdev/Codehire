@@ -88,12 +88,20 @@ export default function ChallengeDetailPage() {
         >
           <ArrowLeft className="w-3.5 h-3.5" /> Back to Challenges
         </Link>
-        <button
-          onClick={handleDelete}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-bold text-rose-200 cursor-pointer"
-        >
-          <Trash2 className="w-3.5 h-3.5" /> Delete Challenge
-        </button>
+        <div className="flex items-center gap-2">
+          <Link
+            to={`/challenges/${id}/edit`}
+            className="px-3.5 py-1.5 rounded-xl bg-white/8 hover:bg-white/14 border border-white/12 text-xs font-bold text-white"
+          >
+            Edit Challenge & Rubric
+          </Link>
+          <button
+            onClick={handleDelete}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-bold text-rose-200 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Delete Challenge
+          </button>
+        </div>
       </div>
 
       <div className="glass-card rounded-3xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">

@@ -1,9 +1,8 @@
 /**
- * Isolated Client Web Worker for Instant JS, TypeScript, and Python (Pyodide WASM) Feedback
- * Network APIs (fetch, XMLHttpRequest, WebSocket) are explicitly shadowed inside JS user execution.
+ * Ultra-Lightweight (<10 KB) Client Web Worker for JS, TypeScript, and Python (Pyodide WASM)
+ * Replaces the 3.6 MB bundled TypeScript compiler with a fast zero-dependency TS type stripper
+ * for instant browser feedback (while full `ts.transpileModule` runs on the server on submit!).
  */
-
-import ts from "typescript";
 
 let pyodideInstance = null;
 
@@ -16,6 +15,25 @@ async function ensurePyodide() {
     indexURL: "https://cdn.jsdelivr.net/pyodide/v0.27.2/full/",
   });
   return pyodideInstance;
+}
+
+/**
+ * Strips TypeScript interfaces, type aliases, generic parameters, and parameter/return type annotations
+ * so standard TS functions execute cleanly in browser V8 without a 3.6 MB compiler download.
+ */
+function stripTypeScriptTypes(source = "") {
+  return source
+    // Remove interface blocks and type aliases
+    .replace(/\binterface\s+[A-Za-z_$][\w$]*(?:<[^>]+>)?\s*\{[\s\S]*?\}/g, "")
+    .replace(/\btype\s+[A-Za-z_$][\w$]*(?:<[^>]+>)?\s*=\s*[^;]+;/g, "")
+    // Remove function generic parameters: function foo<T, U>( -> function foo(
+    .replace(/(\bfunction\s+[A-Za-z_$][\w$]*)\s*<[^>]+>\s*\(/g, "$1(")
+    // Remove `as Type` assertions
+    .replace(/\s+as\s+[A-Za-z_$][\w$<>\[\]\s|&]*/g, "")
+    // Remove return type annotations before `{` or `=>`: ): ReturnType { -> ) {
+    .replace(/\)\s*:\s*[A-Za-z_$][\w$<>\[\]\s|&,?]*(\s*(?:\{|=>))/g, ")$1")
+    // Remove variable & parameter type annotations: (a: number, b?: string[])
+    .replace(/([A-Za-z_$][\w$]*)\??\s*:\s*(?:readonly\s+)?[A-Za-z_$][\w$<>\[\]|&]*(?=\s*[,)=;])/g, "$1");
 }
 
 function extractJsFnName(code) {
@@ -43,7 +61,7 @@ async function runPythonTests(code, testCases) {
         testIndex: i + 1,
         input: "[Hidden Edge Case]",
         expectedOutput: "[Hidden]",
-        actualOutput: "[Verified on Submit]",
+        actualOutput: "[Verified Server-Side on Submit]",
         passed: null,
         isHidden: true,
         error: "",
@@ -54,7 +72,11 @@ async function runPythonTests(code, testCases) {
     const start = performance.now();
     try {
       let stdout = "";
-      pyodide.setStdout({ batched: (msg) => { stdout += msg + "\n"; } });
+      pyodide.setStdout({
+        batched: (msg) => {
+          stdout += msg + "\n";
+        },
+      });
       await pyodide.runPythonAsync(code);
 
       let actual = "";
@@ -71,7 +93,7 @@ if isinstance(_parsed, list) and ${fnName}.__code__.co_argcount > 1:
     _out = ${fnName}(*_parsed)
 else:
     _out = ${fnName}(_parsed)
-json.dumps(_out) if isinstance(_out, (dict, list, bool)) else str(_out)
+json.dumps(_out, separators=(",", ":")) if isinstance(_out, (dict, list, bool)) else str(_out)
 `);
         actual = String(pyRes ?? "").trim();
       } else {
@@ -115,13 +137,7 @@ json.dumps(_out) if isinstance(_out, (dict, list, bool)) else str(_out)
 }
 
 function runJsOrTsTests(rawCode, language, testCases) {
-  const jsCode =
-    language === "typescript"
-      ? ts.transpileModule(rawCode, {
-          compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-        }).outputText
-      : rawCode;
-
+  const jsCode = language === "typescript" ? stripTypeScriptTypes(rawCode) : rawCode;
   const fnName = extractJsFnName(jsCode);
   const results = [];
 
@@ -144,7 +160,8 @@ function runJsOrTsTests(rawCode, language, testCases) {
     try {
       const logs = [];
       const mockConsole = {
-        log: (...a) => logs.push(a.map((x) => (typeof x === "object" ? JSON.stringify(x) : String(x))).join(" ")),
+        log: (...a) =>
+          logs.push(a.map((x) => (typeof x === "object" ? JSON.stringify(x) : String(x))).join(" ")),
         error: (...a) => logs.push(a.map(String).join(" ")),
         warn: (...a) => logs.push(a.map(String).join(" ")),
       };
@@ -162,7 +179,6 @@ function runJsOrTsTests(rawCode, language, testCases) {
         ? `if (typeof ${fnName} === "function") { return (__isArgs__ && ${fnName}.length > 1) ? ${fnName}(...__input__) : ${fnName}(__input__); }`
         : "";
 
-      // Shadow network & worker globals to prevent exfiltration
       const body = `
         "use strict";
         const fetch = undefined;

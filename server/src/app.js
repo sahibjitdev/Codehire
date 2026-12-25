@@ -10,6 +10,7 @@ import candidatePortalRoutes from "./routes/candidatePortal.routes.js";
 import submissionRoutes from "./routes/submission.routes.js";
 import analyticsRoutes from "./routes/analytics.routes.js";
 import { getDbStatus } from "./config/db.js";
+import { isOriginAllowed } from "./config/origins.js";
 import { DEPARTMENT_IDS } from "@codehire/shared";
 
 export function createApp(allowedOrigins = []) {
@@ -25,10 +26,7 @@ export function createApp(allowedOrigins = []) {
   app.use(
     cors({
       origin: (origin, callback) => {
-        if (!origin) return callback(null, true);
-        if (allowedOrigins.includes(origin)) return callback(null, true);
-        if (/^http:\/\/localhost:\d+$/.test(origin)) return callback(null, true);
-        if (/\.vercel\.app$/.test(origin) || /\.codehire\.cloud$/.test(origin)) {
+        if (isOriginAllowed(origin, allowedOrigins)) {
           return callback(null, true);
         }
         return callback(new Error(`Origin ${origin} not allowed by CORS`));
@@ -39,9 +37,19 @@ export function createApp(allowedOrigins = []) {
 
   app.use(express.json({ limit: "4mb" }));
 
+  const isTest = process.env.NODE_ENV === "test" || process.env.VITEST;
+
+  const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: isTest ? 1000 : 35,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { message: "Too many authentication attempts — please try again in 15 minutes." },
+  });
+
   const portalLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 180,
+    max: isTest ? 2000 : 240,
     standardHeaders: true,
     legacyHeaders: false,
   });
@@ -49,14 +57,14 @@ export function createApp(allowedOrigins = []) {
   app.get("/api/health", (_req, res) => {
     res.json({
       status: "ok",
-      version: "2.0.0",
+      version: "2.1.0",
       philosophy: "Judge the work, not the resume.",
       departmentsSupported: DEPARTMENT_IDS.length,
       db: getDbStatus(),
     });
   });
 
-  app.use("/api/auth", authRoutes);
+  app.use("/api/auth", authLimiter, authRoutes);
   app.use("/api/org", orgRoutes);
   app.use("/api/challenges", challengeRoutes);
   app.use("/api/portal", portalLimiter, candidatePortalRoutes);
